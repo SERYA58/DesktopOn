@@ -18,7 +18,7 @@ import psutil
 import pyautogui
 from fastapi import FastAPI, HTTPException, Header, Body, UploadFile, File, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
-from PIL import ImageGrab, ImageTk
+from PIL import ImageGrab, ImageTk, Image
 import uvicorn
 
 pyautogui.FAILSAFE = False
@@ -117,7 +117,7 @@ def get_js():
 @app.get("/icon.png")
 def get_icon():
     ico_path = os.path.join(RESOURCE_DIR, "icon.ico")
-    img = ImageGrab.Image.open(ico_path).resize((192, 192))
+    img = Image.open(ico_path).resize((192, 192))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     buf.seek(0)
@@ -318,7 +318,7 @@ def open_site(request: Request, data: dict = Body(...), x_token: str | None = He
     return {"status": "ok"}
 
 def start_server():
-    uvicorn.run(app, host="0.0.0.0", port=int(DATA.get("port", 8080)), log_level="error")
+    uvicorn.run(app, host="0.0.0.0", port=int(DATA.get("port", 8080)), log_config=None)
 
 def add_to_startup():
     startup_dir = os.path.join(os.environ["APPDATA"], r"Microsoft\Windows\Start Menu\Programs\Startup")
