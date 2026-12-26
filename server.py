@@ -79,11 +79,16 @@ def press_key(vk_code: int):
     ctypes.windll.user32.keybd_event(vk_code, 0, 0, 0)
     ctypes.windll.user32.keybd_event(vk_code, 0, 2, 0)
 
+CACHED_GPU_NAME = None
+
 def get_gpu_info() -> dict:
+    global CACHED_GPU_NAME
+    no_window = 0x08000000  # CREATE_NO_WINDOW
+
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
-            encoding="utf-8", stderr=subprocess.DEVNULL
+            encoding="utf-8", stderr=subprocess.DEVNULL, creationflags=no_window
         ).strip().splitlines()[0]
         parts = [p.strip() for p in out.split(",")]
         return {
@@ -95,14 +100,17 @@ def get_gpu_info() -> dict:
     except Exception:
         pass
 
-    try:
-        out = subprocess.check_output(
-            ["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController | Select-Object -First 1).Name"],
-            encoding="utf-8", stderr=subprocess.DEVNULL
-        ).strip()
-        return {"name": out or "Встроенная / Не определена", "load": "Н/Д", "vram": "Н/Д", "temp": "Н/Д"}
-    except Exception:
-        return {"name": "Не определена", "load": "Н/Д", "vram": "Н/Д", "temp": "Н/Д"}
+    if CACHED_GPU_NAME is None:
+        try:
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController | Select-Object -First 1).Name"],
+                encoding="utf-8", stderr=subprocess.DEVNULL, creationflags=no_window
+            ).strip()
+            CACHED_GPU_NAME = out or "Встроенная видеокарта"
+        except Exception:
+            CACHED_GPU_NAME = "Не определена"
+
+    return {"name": CACHED_GPU_NAME, "load": "Н/Д", "vram": "Н/Д", "temp": "Н/Д"}
 
 @app.get("/", response_class=HTMLResponse)
 def index():
@@ -121,7 +129,7 @@ def get_icon():
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     buf.seek(0)
-    return StreamingResponse(buf, media_type="image/png")
+    return StreamingResponse(buf, media_type="image/png")   
 
 
 @app.post("/api/pair")
