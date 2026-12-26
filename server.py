@@ -7,15 +7,18 @@ import socket
 import ctypes
 import secrets
 import platform
+import threading
 import subprocess
 import webbrowser
+import tkinter as tk
+from tkinter import messagebox
 import pyotp
 import qrcode
 import psutil
 import pyautogui
 from fastapi import FastAPI, HTTPException, Header, Body, UploadFile, File, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
-from PIL import ImageGrab
+from PIL import ImageGrab, ImageTk
 import uvicorn
 
 pyautogui.FAILSAFE = False
@@ -110,6 +113,16 @@ def index():
 def get_js():
     with open(os.path.join(RESOURCE_DIR, "app.js"), "r", encoding="utf-8") as f:
         return HTMLResponse(content=f.read(), media_type="application/javascript")
+    
+@app.get("/icon.png")
+def get_icon():
+    ico_path = os.path.join(RESOURCE_DIR, "icon.ico")
+    img = ImageGrab.Image.open(ico_path).resize((192, 192))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return StreamingResponse(buf, media_type="image/png")
+
 
 @app.post("/api/pair")
 def pair_device(request: Request, data: dict = Body(...)):
@@ -251,9 +264,18 @@ def control_mouse(request: Request, data: dict = Body(...), x_token: str | None 
     elif m_type == "click":
         pyautogui.click(button=data.get("button", "left"))
     elif m_type == "text":
-        pyautogui.write(data.get("text", ""), interval=0.02)
-        if data.get("enter"):
-            pyautogui.press("enter")
+        text = data.get("text", "")
+        if text:
+            subprocess.run(["clip"], input=text.encode("utf-16le"), check=True)
+            time.sleep(0.05)
+            # Код клавиши V = 0x56 (работает при любой раскладке клавиатуры)
+            ctypes.windll.user32.keybd_event(0x11, 0, 0, 0) # Ctrl down
+            ctypes.windll.user32.keybd_event(0x56, 0, 0, 0) # V down
+            ctypes.windll.user32.keybd_event(0x56, 0, 2, 0) # V up
+            ctypes.windll.user32.keybd_event(0x11, 0, 2, 0) # Ctrl up
+            if data.get("enter"):
+                time.sleep(0.05)
+                pyautogui.press("enter")
     return {"status": "ok"}
 
 @app.post("/api/kill")
@@ -271,15 +293,7 @@ async def upload_file(request: Request, file: UploadFile = File(...), x_token: s
         f.write(await file.read())
     return {"message": f"✅ Сохранено в Загрузки: {file.filename}"}
 
-@app.post("/api/upload")
-async def upload_file(request: Request, file: UploadFile = File(...), x_token: str | None = Header(default=None)):
-    check_auth(request, x_token)
-    downloads_dir = os.path.join(os.path.expanduser("~"), "Downloads")
-    save_path = os.path.join(downloads_dir, file.filename)
-    with open(save_path, "wb") as f:
-        f.write(await file.read())
-    return {"message": f"✅ Сохранено в Загрузки: {file.filename}"}
-
+@app.post("/api/run_app")
 @app.post("/api/run_app")
 def run_app(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
     check_auth(request, x_token)
@@ -303,23 +317,78 @@ def open_site(request: Request, data: dict = Body(...), x_token: str | None = He
         webbrowser.open(url)
     return {"status": "ok"}
 
-def print_pairing_info():
+def start_server():
+    uvicorn.run(app, host="0.0.0.0", port=int(DATA.get("port", 8080)), log_level="error")
+
+def add_to_startup():
+    startup_dir = os.path.join(os.environ["APPDATA"], r"Microsoft\Windows\Start Menu\Programs\Startup")
+    bat_path = os.path.join(startup_dir, "DesktopOn.bat")
+    target = f'"{sys.executable}"' if getattr(sys, 'frozen', False) else f'pythonw.exe "{os.path.abspath(__file__)}"'
+    with open(bat_path, "w", encoding="utf-8") as f:
+        f.write(f'@echo off\nstart "" {target}\n')
+    messagebox.showinfo("DesktopOn", "✅ Программа добавлена в автозагрузку Windows!")
+
+def run_gui():
     local_ip = get_local_ip()
     port = DATA.get("port", 8080)
+    url = f"http://{local_ip}:{port}"
     uri = pyotp.TOTP(DATA["totp_secret"]).provisioning_uri(name="PC", issuer_name="DesktopOn")
 
-    print("\n" + "=" * 50)
-    print("🖥  DesktopOn успешно запущен!")
-    print(f"🌐 Адрес в локальной сети: http://{local_ip}:{port}")
-    print(f"🔑 Секретный ключ: {DATA['totp_secret']}")
-    print("📱 Отсканируйте QR-код в Google Authenticator / Яндекс Ключ:")
-    print("=" * 50)
+    root = tk.Tk()
+    root.title("DesktopOn")
+    root.geometry("380x585")
+    root.resizable(False, False)
+    root.configure(bg="#0f172a")
 
-    qr = qrcode.QRCode(border=1)
+    ico_path = os.path.join(RESOURCE_DIR, "icon.ico")
+    if os.path.exists(ico_path):
+        root.iconbitmap(ico_path)
+
+    # Перекрашиваем системную шапку Windows 10/11 в тёмный цвет
+    root.update()
+    hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+    ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(ctypes.c_int(1)), 4)
+
+    tk.Label(root, text="⚡ DesktopOn", font=("Segoe UI", 20, "bold"), bg="#0f172a", fg="#60a5fa").pack(pady=(16, 2))
+    tk.Label(root, text="● Сервер активен и готов к работе", font=("Segoe UI", 10), bg="#0f172a", fg="#34d399").pack(pady=(0, 14))
+
+    qr = qrcode.QRCode(box_size=6, border=2)
     qr.add_data(uri)
-    qr.print_ascii(invert=True)
-    print("=" * 50 + "\n")
+    qr.make(fit=True)
+    qr_img = qr.make_image(fill_color="#0f172a", back_color="#ffffff").resize((200, 200))
+    tk_qr = ImageTk.PhotoImage(qr_img)
+
+    qr_frame = tk.Frame(root, bg="#ffffff", padx=8, pady=8, highlightbackground="#3b82f6", highlightthickness=2)
+    qr_frame.pack()
+    qr_label = tk.Label(qr_frame, image=tk_qr, bg="#ffffff")
+    qr_label.image = tk_qr
+    qr_label.pack()
+
+    tk.Label(root, text="1. Отсканируйте QR-код в аутентификаторе\n2. Откройте в браузере телефона этот адрес:", font=("Segoe UI", 9), bg="#0f172a", fg="#94a3b8", justify="center").pack(pady=(14, 6))
+
+    url_entry = tk.Entry(root, font=("Segoe UI", 12, "bold"), justify="center", bg="#1e293b", fg="#38bdf8", bd=0, readonlybackground="#1e293b")
+    url_entry.insert(0, url)
+    url_entry.configure(state="readonly")
+    url_entry.pack(ipady=7, padx=32, fill="x")
+
+    def copy_url():
+        root.clipboard_clear()
+        root.clipboard_append(url)
+        btn_copy.config(text="✅ Адрес скопирован!", bg="#10b981")
+        root.after(2000, lambda: btn_copy.config(text="📋 Скопировать адрес", bg="#3b82f6"))
+
+    btn_copy = tk.Button(root, text="📋 Скопировать адрес", font=("Segoe UI", 10, "bold"), bg="#3b82f6", fg="white", bd=0, cursor="hand2", command=copy_url)
+    btn_copy.pack(pady=(10, 6), ipady=7, padx=32, fill="x")
+
+    btn_startup = tk.Button(root, text="🚀 Добавить в автозагрузку Windows", font=("Segoe UI", 10), bg="#1e293b", fg="#e2e8f0", bd=0, cursor="hand2", command=add_to_startup)
+    btn_startup.pack(pady=4, ipady=7, padx=32, fill="x")
+
+    btn_exit = tk.Button(root, text="🛑 Остановить сервер и выйти", font=("Segoe UI", 10), bg="#ef4444", fg="white", bd=0, cursor="hand2", command=lambda: os._exit(0))
+    btn_exit.pack(pady=(4, 16), ipady=7, padx=32, fill="x")
+
+    root.protocol("WM_DELETE_WINDOW", root.iconify)
+    root.mainloop()
 
 if __name__ == "__main__":
-    print_pairing_info()
-    uvicorn.run(app, host="0.0.0.0", port=int(DATA.get("port", 8080)), log_level="warning")
+    threading.Thread(target=start_server, daemon=True).start()
+    run_gui()
