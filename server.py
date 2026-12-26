@@ -1,0 +1,325 @@
+import io
+import os
+import sys
+import json
+import time
+import socket
+import ctypes
+import secrets
+import platform
+import subprocess
+import webbrowser
+import pyotp
+import qrcode
+import psutil
+import pyautogui
+from fastapi import FastAPI, HTTPException, Header, Body, UploadFile, File, Request
+from fastapi.responses import HTMLResponse, StreamingResponse
+from PIL import ImageGrab
+import uvicorn
+
+pyautogui.FAILSAFE = False
+app = FastAPI(title="DesktopOn")
+
+RESOURCE_DIR = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+APP_DIR = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
+DATA_PATH = os.path.join(APP_DIR, "user_data.json")
+
+FAILED_ATTEMPTS: dict[str, list] = {}
+
+def get_local_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+def save_data(data: dict):
+    with open(DATA_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=4)
+
+def load_or_create_data() -> dict:
+    if os.path.exists(DATA_PATH):
+        with open(DATA_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    default_data = {
+        "totp_secret": pyotp.random_base32(),
+        "session_tokens": [],
+        "port": 8080,
+        "apps": {
+            "🧮 Калькулятор": "calc.exe",
+            "📝 Блокнот": "notepad.exe"
+        },
+        "sites": {
+            "▶️ YouTube": "https://youtube.com",
+            "🔍 Google": "https://google.com"
+        }
+    }
+    save_data(default_data)
+    return default_data
+
+DATA = load_or_create_data()
+
+def check_auth(request: Request, x_token: str | None):
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    if client_ip in FAILED_ATTEMPTS and now < FAILED_ATTEMPTS[client_ip][1]:
+        raise HTTPException(status_code=429, detail="Слишком много попыток. Подождите 15 минут.")
+    if not x_token or x_token not in DATA["session_tokens"]:
+        raise HTTPException(status_code=401, detail="Требуется привязка устройства")
+
+def press_key(vk_code: int):
+    ctypes.windll.user32.keybd_event(vk_code, 0, 0, 0)
+    ctypes.windll.user32.keybd_event(vk_code, 0, 2, 0)
+
+def get_gpu_info() -> dict:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
+            encoding="utf-8", stderr=subprocess.DEVNULL
+        ).strip().splitlines()[0]
+        parts = [p.strip() for p in out.split(",")]
+        return {
+            "name": parts[0],
+            "load": f"{parts[1]}%",
+            "vram": f"{parts[2]} / {parts[3]} МБ",
+            "temp": f"{parts[4]}°C"
+        }
+    except Exception:
+        pass
+
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController | Select-Object -First 1).Name"],
+            encoding="utf-8", stderr=subprocess.DEVNULL
+        ).strip()
+        return {"name": out or "Встроенная / Не определена", "load": "Н/Д", "vram": "Н/Д", "temp": "Н/Д"}
+    except Exception:
+        return {"name": "Не определена", "load": "Н/Д", "vram": "Н/Д", "temp": "Н/Д"}
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    with open(os.path.join(RESOURCE_DIR, "index.html"), "r", encoding="utf-8") as f:
+        return f.read()
+
+@app.get("/app.js")
+def get_js():
+    with open(os.path.join(RESOURCE_DIR, "app.js"), "r", encoding="utf-8") as f:
+        return HTMLResponse(content=f.read(), media_type="application/javascript")
+
+@app.post("/api/pair")
+def pair_device(request: Request, data: dict = Body(...)):
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    if client_ip in FAILED_ATTEMPTS and now < FAILED_ATTEMPTS[client_ip][1]:
+        raise HTTPException(status_code=429, detail="Доступ заблокирован на 15 мин")
+
+    code = str(data.get("code", "")).strip().replace(" ", "")
+    if pyotp.TOTP(DATA["totp_secret"]).verify(code, valid_window=1):
+        FAILED_ATTEMPTS.pop(client_ip, None)
+        new_token = secrets.token_hex(32)
+        DATA["session_tokens"].append(new_token)
+        save_data(DATA)
+        return {"token": new_token}
+
+    record = FAILED_ATTEMPTS.get(client_ip, [0, 0])
+    record[0] += 1
+    if record[0] >= 5:
+        record[1] = now + 900
+    FAILED_ATTEMPTS[client_ip] = record
+    raise HTTPException(status_code=401, detail=f"Неверный код ({record[0]}/5)")
+
+@app.get("/api/status")
+def get_status(request: Request, x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+
+    cpu_pct = psutil.cpu_percent(interval=0.1)
+    cpu_freq = psutil.cpu_freq()
+    freq_str = f"{round(cpu_freq.current)} МГц" if cpu_freq else "Н/Д"
+
+    mem = psutil.virtual_memory()
+    ram_used = round(mem.used / (1024**3), 1)
+    ram_total = round(mem.total / (1024**3), 1)
+
+    battery = psutil.sensors_battery()
+    bat_info = f"{battery.percent}% {'⚡' if battery.power_plugged else '🔋'}" if battery else "От сети"
+
+    disks = []
+    for part in psutil.disk_partitions():
+        if 'cdrom' in part.opts or part.fstype == '':
+            continue
+        try:
+            usage = psutil.disk_usage(part.mountpoint)
+            disks.append({
+                "device": part.device.replace("\\", ""),
+                "used": round(usage.used / (1024**3), 1),
+                "total": round(usage.total / (1024**3), 1),
+                "percent": usage.percent
+            })
+        except Exception:
+            pass
+
+    uptime_sec = int(time.time() - psutil.boot_time())
+    hours, rem = divmod(uptime_sec, 3600)
+    minutes, _ = divmod(rem, 60)
+
+    procs = []
+    for p in psutil.process_iter(['pid', 'name', 'memory_info']):
+        try:
+            mem_mb = round(p.info['memory_info'].rss / (1024 * 1024))
+            if mem_mb > 60 and p.info['name'] not in ("System Idle Process", "System", "svchost.exe"):
+                procs.append({"pid": p.info['pid'], "name": p.info['name'], "mem": mem_mb})
+        except Exception:
+            pass
+    procs.sort(key=lambda x: x["mem"], reverse=True)
+
+    return {
+        "cpu": cpu_pct,
+        "cpu_cores": psutil.cpu_count(logical=True),
+        "cpu_freq": freq_str,
+        "ram_percent": mem.percent,
+        "ram_text": f"{ram_used} / {ram_total} ГБ",
+        "gpu": get_gpu_info(),
+        "disks": disks,
+        "battery": bat_info,
+        "uptime": f"{hours} ч {minutes} мин",
+        "os": f"{platform.system()} {platform.release()}",
+        "apps": list(DATA["apps"].keys()),
+        "sites": list(DATA["sites"].keys()),
+        "processes": procs[:6]
+    }
+
+@app.post("/api/manage_item")
+def manage_item(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    category, action, name = data.get("category"), data.get("action"), data.get("name", "").strip()
+    if category not in ("apps", "sites") or not name:
+        raise HTTPException(status_code=400, detail="Некорректные данные")
+
+    if action == "add":
+        value = data.get("value", "").strip().strip('"')
+        if not value:
+            raise HTTPException(status_code=400, detail="Укажите путь или ссылку")
+        DATA[category][name] = value
+    elif action == "remove":
+        DATA[category].pop(name, None)
+
+    save_data(DATA)
+    return {"status": "ok"}
+
+@app.get("/api/screenshot")
+def get_screenshot(request: Request, x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    img = ImageGrab.grab()
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=75)
+    buf.seek(0)
+    return StreamingResponse(buf, media_type="image/jpeg")
+
+@app.post("/api/action")
+def do_action(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    act = data.get("action")
+    if act == "vol_up":
+        for _ in range(3):
+            press_key(0xAF)
+    elif act == "vol_down":
+        for _ in range(3):
+            press_key(0xAE)
+    elif act == "mute":
+        press_key(0xAD)
+    elif act == "play_pause":
+        press_key(0xB3)
+    elif act == "sleep":
+        os.system("rundll32.exe powrprof.dll,SetSuspendState 0,1,0")
+    elif act == "reboot":
+        os.system("shutdown /r /t 5")
+    elif act == "shutdown":
+        os.system("shutdown /s /t 5")
+    return {"status": "ok"}
+
+@app.post("/api/mouse")
+def control_mouse(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    m_type = data.get("type")
+    if m_type == "move":
+        pyautogui.moveRel(int(data.get("dx", 0)), int(data.get("dy", 0)), _pause=False)
+    elif m_type == "click":
+        pyautogui.click(button=data.get("button", "left"))
+    elif m_type == "text":
+        pyautogui.write(data.get("text", ""), interval=0.02)
+        if data.get("enter"):
+            pyautogui.press("enter")
+    return {"status": "ok"}
+
+@app.post("/api/kill")
+def kill_process(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    psutil.Process(int(data.get("pid"))).terminate()
+    return {"status": "ok"}
+
+@app.post("/api/upload")
+async def upload_file(request: Request, file: UploadFile = File(...), x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    downloads_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+    save_path = os.path.join(downloads_dir, file.filename)
+    with open(save_path, "wb") as f:
+        f.write(await file.read())
+    return {"message": f"✅ Сохранено в Загрузки: {file.filename}"}
+
+@app.post("/api/upload")
+async def upload_file(request: Request, file: UploadFile = File(...), x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    downloads_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+    save_path = os.path.join(downloads_dir, file.filename)
+    with open(save_path, "wb") as f:
+        f.write(await file.read())
+    return {"message": f"✅ Сохранено в Загрузки: {file.filename}"}
+
+@app.post("/api/run_app")
+def run_app(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    raw_path = DATA["apps"].get(data.get("name"))
+    if not raw_path:
+        raise HTTPException(status_code=404, detail="Не найдено")
+    path = os.path.expandvars(raw_path).strip('"')
+    if path.lower().endswith((".exe", ".lnk", ".bat")) and os.path.exists(path):
+        os.startfile(path)
+    else:
+        subprocess.Popen(path, shell=True)
+    return {"status": "ok"}
+
+@app.post("/api/open_site")
+def open_site(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    url = DATA["sites"].get(data.get("name"))
+    if url:
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        webbrowser.open(url)
+    return {"status": "ok"}
+
+def print_pairing_info():
+    local_ip = get_local_ip()
+    port = DATA.get("port", 8080)
+    uri = pyotp.TOTP(DATA["totp_secret"]).provisioning_uri(name="PC", issuer_name="DesktopOn")
+
+    print("\n" + "=" * 50)
+    print("🖥  DesktopOn успешно запущен!")
+    print(f"🌐 Адрес в локальной сети: http://{local_ip}:{port}")
+    print(f"🔑 Секретный ключ: {DATA['totp_secret']}")
+    print("📱 Отсканируйте QR-код в Google Authenticator / Яндекс Ключ:")
+    print("=" * 50)
+
+    qr = qrcode.QRCode(border=1)
+    qr.add_data(uri)
+    qr.print_ascii(invert=True)
+    print("=" * 50 + "\n")
+
+if __name__ == "__main__":
+    print_pairing_info()
+    uvicorn.run(app, host="0.0.0.0", port=int(DATA.get("port", 8080)), log_level="warning")
