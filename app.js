@@ -1,4 +1,5 @@
 let token = localStorage.getItem("desktopon_token") || "";
+let brightnessLoaded = false;
 
 function showToast(text, isErr = false) {
     const t = document.getElementById("toast");
@@ -51,6 +52,24 @@ async function pairDevice() {
     }
 }
 
+async function loadBrightness() {
+    const res = await api("/api/brightness", "GET");
+    if (!res || !res.ok) return;
+    const data = await res.json();
+    if (!data.supported) {
+        document.getElementById("brightness-warn").style.display = "block";
+        document.getElementById("brightness-slider").disabled = true;
+        return;
+    }
+    const slider = document.getElementById("brightness-slider");
+    slider.value = data.brightness;
+    document.getElementById("brightness-val").innerText = data.brightness + "%";
+}
+
+async function setBrightness(level) {
+    await api("/api/brightness", "POST", { level: parseInt(level) });
+}
+
 async function refreshStatus() {
     if (!token) {
         document.getElementById("pair-screen").style.display = "block";
@@ -63,6 +82,11 @@ async function refreshStatus() {
     document.getElementById("pair-screen").style.display = "none";
     document.getElementById("app").style.display = "block";
     document.getElementById("navbar").style.display = "flex";
+
+    if (!brightnessLoaded) {
+        brightnessLoaded = true;
+        loadBrightness();
+    }
 
     document.getElementById("top-bat").innerText = data.battery;
     document.getElementById("cpu-val").innerText = `${data.cpu}%`;

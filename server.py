@@ -20,6 +20,10 @@ from fastapi import FastAPI, HTTPException, Header, Body, UploadFile, File, Requ
 from fastapi.responses import HTMLResponse, StreamingResponse
 from PIL import ImageGrab, ImageTk, Image
 import uvicorn
+import pystray
+import screen_brightness_control as sbc
+from winotify import Notification
+from pynput.keyboard import Controller as KeyboardController, Key
 
 pyautogui.FAILSAFE = False
 app = FastAPI(title="DesktopOn")
@@ -47,7 +51,17 @@ def save_data(data: dict):
 def load_or_create_data() -> dict:
     if os.path.exists(DATA_PATH):
         with open(DATA_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            # миграция старых файлов без hotkeys
+            if "hotkeys" not in data:
+                data["hotkeys"] = {
+                    "🗔 Свернуть всё": "win+d",
+                    "🔁 Alt+Tab": "alt+tab",
+                    "🔒 Блокировка": "win+l",
+                    "♻️ Вернуть вкладку": "ctrl+shift+t"
+                }
+                save_data(data)
+            return data
 
     default_data = {
         "totp_secret": pyotp.random_base32(),
@@ -60,6 +74,12 @@ def load_or_create_data() -> dict:
         "sites": {
             "▶️ YouTube": "https://youtube.com",
             "🔍 Google": "https://google.com"
+        },
+        "hotkeys": {
+            "🗔 Свернуть всё": "win+d",
+            "🔁 Alt+Tab": "alt+tab",
+            "🔒 Блокировка": "win+l",
+            "♻️ Вернуть вкладку": "ctrl+shift+t"
         }
     }
     save_data(default_data)
@@ -79,11 +99,60 @@ def press_key(vk_code: int):
     ctypes.windll.user32.keybd_event(vk_code, 0, 0, 0)
     ctypes.windll.user32.keybd_event(vk_code, 0, 2, 0)
 
+# ---------- Горячие клавиши ----------
+keyboard = KeyboardController()
+
+SPECIAL_KEYS = {
+    "win": Key.cmd,
+    "ctrl": Key.ctrl,
+    "alt": Key.alt,
+    "shift": Key.shift,
+    "tab": Key.tab,
+    "enter": Key.enter,
+    "esc": Key.esc,
+    "space": Key.space,
+    "backspace": Key.backspace,
+    "up": Key.up,
+    "down": Key.down,
+    "left": Key.left,
+    "right": Key.right,
+    "delete": Key.delete,
+    "home": Key.home,
+    "end": Key.end,
+    "pageup": Key.page_up,
+    "pagedown": Key.page_down,
+    "f1": Key.f1, "f2": Key.f2, "f3": Key.f3, "f4": Key.f4,
+    "f5": Key.f5, "f6": Key.f6, "f7": Key.f7, "f8": Key.f8,
+    "f9": Key.f9, "f10": Key.f10, "f11": Key.f11, "f12": Key.f12,
+}
+
+def execute_hotkey(combo: str) -> bool:
+    parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+    if not parts:
+        return False
+    keys_to_press = []
+    for p in parts:
+        if p in SPECIAL_KEYS:
+            keys_to_press.append(SPECIAL_KEYS[p])
+        elif len(p) == 1:
+            keys_to_press.append(p)
+        else:
+            return False
+    try:
+        for k in keys_to_press:
+            keyboard.press(k)
+        for k in reversed(keys_to_press):
+            keyboard.release(k)
+        return True
+    except Exception:
+        return False
+# ------------------------------------------
+
 CACHED_GPU_NAME = None
 
 def get_gpu_info() -> dict:
     global CACHED_GPU_NAME
-    no_window = 0x08000000  # CREATE_NO_WINDOW
+    no_window = 0x08000000
 
     try:
         out = subprocess.check_output(
@@ -121,7 +190,7 @@ def index():
 def get_js():
     with open(os.path.join(RESOURCE_DIR, "app.js"), "r", encoding="utf-8") as f:
         return HTMLResponse(content=f.read(), media_type="application/javascript")
-    
+
 @app.get("/icon.png")
 def get_icon():
     ico_path = os.path.join(RESOURCE_DIR, "icon.ico")
@@ -129,8 +198,7 @@ def get_icon():
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     buf.seek(0)
-    return StreamingResponse(buf, media_type="image/png")   
-
+    return StreamingResponse(buf, media_type="image/png")
 
 @app.post("/api/pair")
 def pair_device(request: Request, data: dict = Body(...)):
@@ -145,6 +213,20 @@ def pair_device(request: Request, data: dict = Body(...)):
         new_token = secrets.token_hex(32)
         DATA["session_tokens"].append(new_token)
         save_data(DATA)
+
+        try:
+            threading.Thread(
+                target=lambda: Notification(
+                    app_id="DesktopOn",
+                    title="DesktopOn",
+                    msg=f"📱 Новое подключение с {client_ip}",
+                    duration="short"
+                ).show(),
+                daemon=True
+            ).start()
+        except Exception:
+            pass
+
         return {"token": new_token}
 
     record = FAILED_ATTEMPTS.get(client_ip, [0, 0])
@@ -167,7 +249,12 @@ def get_status(request: Request, x_token: str | None = Header(default=None)):
     ram_total = round(mem.total / (1024**3), 1)
 
     battery = psutil.sensors_battery()
-    bat_info = f"{battery.percent}% {'⚡' if battery.power_plugged else '🔋'}" if battery else "От сети"
+    if battery:
+        device_type = "Ноутбук"
+        bat_info = f"💻 {battery.percent}% {'⚡' if battery.power_plugged else '🔋'}"
+    else:
+        device_type = "ПК"
+        bat_info = "🖥 От сети"
 
     disks = []
     for part in psutil.disk_partitions():
@@ -207,18 +294,39 @@ def get_status(request: Request, x_token: str | None = Header(default=None)):
         "gpu": get_gpu_info(),
         "disks": disks,
         "battery": bat_info,
+        "device_type": device_type,
         "uptime": f"{hours} ч {minutes} мин",
         "os": f"{platform.system()} {platform.release()}",
         "apps": list(DATA["apps"].keys()),
         "sites": list(DATA["sites"].keys()),
+        "hotkeys": list(DATA.get("hotkeys", {}).keys()),
         "processes": procs[:6]
     }
+
+@app.get("/api/brightness")
+def get_brightness(request: Request, x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    try:
+        values = sbc.get_brightness()
+        return {"brightness": values[0] if values else 50, "supported": True}
+    except Exception as e:
+        return {"brightness": 50, "supported": False, "error": str(e)}
+
+@app.post("/api/brightness")
+def set_brightness(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    try:
+        level = max(0, min(100, int(data.get("level", 50))))
+        sbc.set_brightness(level)
+        return {"status": "ok", "level": level}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Не удалось изменить яркость: {e}")
 
 @app.post("/api/manage_item")
 def manage_item(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
     check_auth(request, x_token)
     category, action, name = data.get("category"), data.get("action"), data.get("name", "").strip()
-    if category not in ("apps", "sites") or not name:
+    if category not in ("apps", "sites", "hotkeys") or not name:
         raise HTTPException(status_code=400, detail="Некорректные данные")
 
     if action == "add":
@@ -263,6 +371,27 @@ def do_action(request: Request, data: dict = Body(...), x_token: str | None = He
         os.system("shutdown /s /t 5")
     return {"status": "ok"}
 
+@app.post("/api/hotkey")
+def do_hotkey(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    combo = str(data.get("combo", "")).strip()
+    if not combo:
+        raise HTTPException(status_code=400, detail="Пустая комбинация")
+    if not execute_hotkey(combo):
+        raise HTTPException(status_code=400, detail=f"Неизвестная комбинация: {combo}")
+    return {"status": "ok"}
+
+@app.post("/api/run_hotkey")
+def run_hotkey(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
+    check_auth(request, x_token)
+    name = data.get("name")
+    combo = DATA.get("hotkeys", {}).get(name)
+    if not combo:
+        raise HTTPException(status_code=404, detail="Не найдено")
+    if not execute_hotkey(combo):
+        raise HTTPException(status_code=400, detail=f"Не удалось выполнить: {combo}")
+    return {"status": "ok"}
+
 @app.post("/api/mouse")
 def control_mouse(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
     check_auth(request, x_token)
@@ -276,11 +405,10 @@ def control_mouse(request: Request, data: dict = Body(...), x_token: str | None 
         if text:
             subprocess.run(["clip"], input=text.encode("utf-16le"), check=True)
             time.sleep(0.05)
-            # Код клавиши V = 0x56 (работает при любой раскладке клавиатуры)
-            ctypes.windll.user32.keybd_event(0x11, 0, 0, 0) # Ctrl down
-            ctypes.windll.user32.keybd_event(0x56, 0, 0, 0) # V down
-            ctypes.windll.user32.keybd_event(0x56, 0, 2, 0) # V up
-            ctypes.windll.user32.keybd_event(0x11, 0, 2, 0) # Ctrl up
+            ctypes.windll.user32.keybd_event(0x11, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(0x56, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(0x56, 0, 2, 0)
+            ctypes.windll.user32.keybd_event(0x11, 0, 2, 0)
             if data.get("enter"):
                 time.sleep(0.05)
                 pyautogui.press("enter")
@@ -301,7 +429,6 @@ async def upload_file(request: Request, file: UploadFile = File(...), x_token: s
         f.write(await file.read())
     return {"message": f"✅ Сохранено в Загрузки: {file.filename}"}
 
-@app.post("/api/run_app")
 @app.post("/api/run_app")
 def run_app(request: Request, data: dict = Body(...), x_token: str | None = Header(default=None)):
     check_auth(request, x_token)
@@ -336,6 +463,24 @@ def add_to_startup():
         f.write(f'@echo off\nstart "" {target}\n')
     messagebox.showinfo("DesktopOn", "✅ Программа добавлена в автозагрузку Windows!")
 
+def setup_tray(root):
+    def on_open(icon, item):
+        root.after(0, lambda: (root.deiconify(), root.lift(), root.focus_force()))
+
+    def on_exit(icon, item):
+        icon.stop()
+        os._exit(0)
+
+    ico_path = os.path.join(RESOURCE_DIR, "icon.ico")
+    image = Image.open(ico_path)
+    menu = pystray.Menu(
+        pystray.MenuItem("Открыть", on_open, default=True),
+        pystray.MenuItem("Выход", on_exit),
+    )
+    icon = pystray.Icon("DesktopOn", image, "DesktopOn", menu)
+    threading.Thread(target=icon.run, daemon=True).start()
+    return icon
+
 def run_gui():
     local_ip = get_local_ip()
     port = DATA.get("port", 8080)
@@ -352,7 +497,6 @@ def run_gui():
     if os.path.exists(ico_path):
         root.iconbitmap(ico_path)
 
-    # Перекрашиваем системную шапку Windows 10/11 в тёмный цвет
     root.update()
     hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
     ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(ctypes.c_int(1)), 4)
@@ -394,7 +538,8 @@ def run_gui():
     btn_exit = tk.Button(root, text="🛑 Остановить сервер и выйти", font=("Segoe UI", 10), bg="#ef4444", fg="white", bd=0, cursor="hand2", command=lambda: os._exit(0))
     btn_exit.pack(pady=(4, 16), ipady=7, padx=32, fill="x")
 
-    root.protocol("WM_DELETE_WINDOW", root.iconify)
+    root.protocol("WM_DELETE_WINDOW", root.withdraw)
+    setup_tray(root)
     root.mainloop()
 
 if __name__ == "__main__":

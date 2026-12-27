@@ -2,3 +2,6 @@ user_data.json
 .venv/
 __pycache__/
 *.pyc
+build/
+dist/
+*.spec

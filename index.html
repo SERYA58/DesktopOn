@@ -93,6 +93,20 @@
         </div>
 
         <div class="card">
+            <div class="card-title">Яркость экрана</div>
+            <div style="display:flex; align-items:center; gap:10px;">
+                <input type="range" id="brightness-slider" min="0" max="100" value="50"
+                       style="flex:1; accent-color:#3b82f6;"
+                       oninput="document.getElementById('brightness-val').innerText = this.value + '%'"
+                       onchange="setBrightness(this.value)">
+                <span id="brightness-val" style="min-width:44px; text-align:right; color:#94a3b8; font-size:13px;">50%</span>
+            </div>
+            <div id="brightness-warn" style="display:none; color:#f59e0b; font-size:12px; margin-top:6px;">
+                ⚠️ Яркость не поддерживается на этом устройстве
+            </div>
+        </div>
+
+        <div class="card">
             <div class="card-title">Звук и медиа</div>
             <div class="grid-4">
                 <button onclick="sendAction('vol_down')">🔉 -</button>
